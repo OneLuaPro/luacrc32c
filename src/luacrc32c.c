@@ -37,197 +37,136 @@
 #include <lua.h>
 #include <lauxlib.h>
 #include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
 #include <crc32c/crc32c.h>
 
-#define LUACRC32C_VERSION "luacrc32c 1.0.1"
+// LUACRC32C_VERSION comes from project() in CMakeLists.txt
+#define STRINGIFY(x) #x
+#define TOSTRING(x) STRINGIFY(x)
 
-static inline uint16_t htole16(uint16_t x) {
-#if defined(_WIN32)
-  return x; 		// Windows is already Little Endian
-#else
-  return htole16(x); 	// Linux/BSD: real function
-#endif
+// Bytes that are collected before they go to crc32c_extend(). Must be a
+// multiple of the largest elemSize.
+#define CHUNK_SIZE 1024
+
+static int fail(lua_State *L, const char *message) {
+  lua_pushnil(L);		// no result
+  lua_pushstring(L, message);
+  return 2;
 }
 
-static inline uint32_t htole32(uint32_t x) {
-#if defined(_WIN32)
-  return x; 		// Windows is already Little Endian
-#else
-  return htole32(x); 	// Linux/BSD: real function
-#endif
+static int succeed(lua_State *L, uint32_t crc) {
+  lua_pushinteger(L, crc);	// CRC32
+  lua_pushnil(L);		// no error message
+  return 2;
 }
 
-static inline uint64_t htole64(uint64_t x) {
-#if defined(_WIN32)
-  return x; 		// Windows is already Little Endian
-#else
-  return htole64(x); 	// Linux/BSD: real function
-#endif
+static int crcOfString(lua_State *L, uint32_t crc) {
+  size_t len;
+  const char *str = lua_tolstring(L, 1, &len);
+  return succeed(L, crc32c_extend(crc, (const uint8_t*)str, len));
 }
 
-static int doStuff(lua_State *L, uint32_t crc) {
-  if (lua_gettop(L) == 2 && lua_type(L,1) == LUA_TNUMBER && lua_type(L,2) == LUA_TTABLE) {
-    // ---> Signature 1: luacrc32c.value(elemSize, {dataTable})
-    // Desired elemSize in Bytes
-    lua_Integer elemSize = luaL_checkinteger(L, 1);
-    
-    // Check elemSize as 1, 2, 4, 8
-    if (elemSize <= 0 || (elemSize & (elemSize - 1)) != 0 || elemSize > sizeof(lua_Integer)) {
-      // (v & (v - 1)) == 0 checks whether elemSize is a power of 2
-      lua_pushnil(L);	// no result
-      lua_pushstring(L,"elemSize is not 1, 2, 4, or 8");
+// Arguments: elemSize at stack index 1, dataTable at stack index 2
+static int crcOfTable(lua_State *L, uint32_t crc) {
+  lua_Integer elemSize = luaL_checkinteger(L, 1);
+  if (elemSize != 1 && elemSize != 2 && elemSize != 4 && elemSize != 8) {
+    return fail(L, "elemSize is not 1, 2, 4, or 8");
+  }
+
+  // lua_next() visits the elements in any order, so it only checks the keys.
+  lua_Integer count = 0;
+  lua_pushnil(L);		// first dummy key
+  while (lua_next(L, 2) != 0) {
+    lua_pop(L, 1);		// pop the value, keep the key
+    // natural Lua indexing requires positive integer keys
+    if (!lua_isinteger(L, -1)) {
+      return fail(L, "Table key is not an Integer.");
+    }
+    if (lua_tointeger(L, -1) < 1) {
+      return fail(L, "Table key is not greater than zero.");
+    }
+    count++;
+  }
+
+  // Signed and unsigned numbers of elemSize bytes are both allowed. Every
+  // lua_Integer fits into 8 bytes.
+  lua_Integer minValue = LUA_MININTEGER;
+  lua_Integer maxValue = LUA_MAXINTEGER;
+  if (elemSize < 8) {
+    maxValue = ((lua_Integer)1 << (8 * elemSize)) - 1;
+    minValue = -((lua_Integer)1 << (8 * elemSize - 1));
+  }
+
+  uint8_t raw[CHUNK_SIZE];
+  size_t used = 0;
+  for (lua_Integer i = 1; i <= count; i++) {
+    if (lua_rawgeti(L, 2, i) == LUA_TNIL) {
+      // One of the counted keys is larger than count, so there is a gap
+      lua_pushnil(L);		// no result
+      lua_pushfstring(L, "Table has no value at index %I.", (LUAI_UACINT)i);
+      return 2;
+    }
+    if (!lua_isinteger(L, -1)) {
+      return fail(L, "Table value is not an Integer.");
+    }
+    lua_Integer v = lua_tointeger(L, -1);
+    lua_pop(L, 1);
+    if (v < minValue || v > maxValue) {
+      lua_pushnil(L);		// no result
+      lua_pushfstring(L, "Table value exceeds selected %d byte elemSize.",
+		      (int)elemSize);
       return 2;
     }
 
-    // Serialization buffer
-    uint8_t raw[sizeof(lua_Integer)];
-
-    // Traverse the full table and calculate CRC successively
-    lua_pushnil(L);	// Push first dummy key
-    while (lua_next(L,2) != 0) {
-      // key at index -2, natural Lua indexing requires key as integer
-      if (!lua_isinteger(L,-2)) {
-	lua_pushnil(L);	// no result
-	lua_pushstring(L,"Table key is not an Integer.");
-	return 2;
-      }
-      // key must be a positive number
-      if (lua_tointeger(L,-2) < 1) {
-	lua_pushnil(L);	// no result
-	lua_pushstring(L,"Table key is not greater than zero.");
-	return 2;
-      }
-      // value at index -1, check if value is integer
-      if (!lua_isinteger(L,-1)) {
-	lua_pushnil(L);	// no result
-	lua_pushstring(L,"Table value is not an Integer.");
-	return 2;
-      }
-      lua_Integer v = lua_tointeger(L,-1);
-      // pop the value, keep the key for the next iteration
-      lua_pop(L,1);
-
-      // Check and prepare. elemSize counts in Bytes
-      if (elemSize == 1) {
-	if (v < INT8_MIN || v > UINT8_MAX) {
-	  lua_pushnil(L);	// no result
-	  lua_pushstring(L,"Table value exceeds selected 1 byte elemSize.");
-	  return 2;
-	}
-	raw[0] = (uint8_t)v;
-      }
-      else if (elemSize == 2) {
-	if (v < INT16_MIN || v > UINT16_MAX) {
-	  lua_pushnil(L);	// no result
-	  lua_pushstring(L,"Table value exceeds selected 2 byte elemSize.");
-	  return 2;
-	}
-	uint16_t tmp = htole16((uint16_t)v);
-	memcpy(raw, &tmp, sizeof(tmp));
-      }
-      else if (elemSize == 4) {
-	if (v < INT32_MIN || v > UINT32_MAX) {
-	  lua_pushnil(L);	// no result
-	  lua_pushstring(L,"Table value exceeds selected 4 byte elemSize.");
-	  return 2;
-	}
-	uint32_t tmp = htole32((uint32_t)v);
-	memcpy(raw, &tmp, sizeof(tmp));
-      }
-      else if (elemSize == 8) {
-	if (v < INT64_MIN || v > UINT64_MAX) {
-	  // Note: this bail-out will never be reached, because there is no integer
-	  // number larger than UINT64_MAX or smaller than INT64_MIN as long as we
-	  // deal with 8 byte signed/unsigend integer datatypes in Lua.
-	  //
-	  // Lua 5.4.8  Copyright (C) 1994-2025 Lua.org, PUC-Rio
-	  // > print(math.mininteger)
-	  // -9223372036854775808	<- this is INT64_MIN = -2**63
-	  // > print(math.maxinteger)
-	  //  9223372036854775807	<- this is INT64_MAX = 2**63 - 1
-	  //
-	  // 18446744073709551615	<- this is UINT64_MAX = 2**64 - 1
-	  lua_pushnil(L);	// no result
-	  lua_pushstring(L,"Table value exceeds selected 8 byte elemSize.");
-	  return 2;
-	}
-	uint64_t tmp = htole64((uint64_t)v);
-	memcpy(raw, &tmp, sizeof(tmp));
-      }
-      else {
-	lua_pushnil(L);	// no result
-	lua_pushstring(L,"Impossible value for elemSize.");
-	return 2;
-      }
-
-      // Calculate CRC32
-      crc = crc32c_extend(crc, raw, (size_t)elemSize);
-    }     
+    // Serialize in little-endian order, independent of the CPU
+    lua_Unsigned rest = (lua_Unsigned)v;
+    for (int n = 0; n < (int)elemSize; n++) {
+      raw[used++] = (uint8_t)(rest & 0xff);
+      rest >>= 8;
+    }
+    if (used == sizeof(raw)) {
+      crc = crc32c_extend(crc, raw, used);
+      used = 0;
+    }
   }
-  else if (lua_gettop(L) == 1 && lua_type(L,1) == LUA_TSTRING) {
-    // ---> Signature 2: luacrc32c.value(string)
-    size_t len;
-    const char *str = luaL_checklstring(L,1,&len);
-    crc = crc32c_extend(crc, (const uint8_t*)str, len);
-  }
-  else {
-    return luaL_error(L,"Wrong signature - neither (elemSize, {dataTable}) nor (string).");
-  }
-  
-  // return result and status
-  lua_pushinteger(L,crc);	// Return CRC32
-  lua_pushnil(L);		// No error message
-  return 2;  
-}
-
-static uint32_t getCrcFromStack(lua_State *L, int arg) {
-  if (!lua_isinteger(L,arg)) {
-    lua_pushnil(L);	// no result
-    lua_pushstring(L,"CRC value is not an Integer.");
-    return 2;
-  }
-  // read crc value from stack
-  uint32_t crc = (uint32_t)luaL_checkinteger (L, arg);
-  if (crc < 0 || crc > UINT32_MAX) {
-    // given crc out of range
-    lua_pushnil(L);	// no result
-    lua_pushstring(L,"CRC value is out of range.");
-    return 2;      
-  }
-  // pop crc value from stack
-  lua_pop(L,1);
-  // return crc
-  return crc;
+  return succeed(L, crc32c_extend(crc, raw, used));
 }
 
 static int luacrc32c_value(lua_State *L) {
   // crc start value is always 0 here
-  return doStuff(L,0);
+  if (lua_gettop(L) == 2 && lua_type(L, 1) == LUA_TNUMBER
+      && lua_type(L, 2) == LUA_TTABLE) {
+    // ---> Signature 1: luacrc32c.value(elemSize, {dataTable})
+    return crcOfTable(L, 0);
+  }
+  if (lua_gettop(L) == 1 && lua_type(L, 1) == LUA_TSTRING) {
+    // ---> Signature 2: luacrc32c.value(string)
+    return crcOfString(L, 0);
+  }
+  return luaL_error(L, "Wrong signature - neither (elemSize, {dataTable}) nor "
+		    "(string).");
 }
 
 static int luacrc32c_extend(lua_State *L) {
-  // crc start value comes as input from argument list
-  if (lua_gettop(L) == 3 && lua_type(L,1) == LUA_TNUMBER && lua_type(L,2) == LUA_TTABLE
-      && lua_type(L,3) == LUA_TNUMBER) {
-    // ---> Signature 1: luacrc32c.value(elemSize, {dataTable}, crc)
-    return doStuff(L,getCrcFromStack(L,3));
+  // crc start value is the last argument
+  int top = lua_gettop(L);
+  int isTable = top == 3 && lua_type(L, 1) == LUA_TNUMBER
+    && lua_type(L, 2) == LUA_TTABLE;
+  int isString = top == 2 && lua_type(L, 1) == LUA_TSTRING;
+  if ((!isTable && !isString) || lua_type(L, top) != LUA_TNUMBER) {
+    return luaL_error(L, "Wrong signature - neither (elemSize, {dataTable}, "
+		      "crc) nor (string, crc).");
   }
-  else if (lua_gettop(L) == 2 && lua_type(L,1) == LUA_TSTRING && lua_type(L,2) == LUA_TNUMBER) {
-    // ---> Signature 2: luacrc32c.value(string, crc)
-    return doStuff(L,getCrcFromStack(L,2));
+  if (!lua_isinteger(L, top)) {
+    return fail(L, "CRC value is not an Integer.");
   }
-  else {
-    return luaL_error(L,"Wrong signature - neither (elemSize, {dataTable}, crc) nor (string, crc).");
+  lua_Integer crc = lua_tointeger(L, top);
+  if (crc < 0 || crc > (lua_Integer)UINT32_MAX) {
+    return fail(L, "CRC value is out of range.");
   }
+  // ---> Signature 1: luacrc32c.extend(elemSize, {dataTable}, crc)
+  // ---> Signature 2: luacrc32c.extend(string, crc)
+  return isTable ? crcOfTable(L, (uint32_t)crc) : crcOfString(L, (uint32_t)crc);
 }
-
-static const struct luaL_Reg luacrc32c_metamethods [] = {
-  {"__call", luacrc32c_value},
-  {"__call", luacrc32c_extend},
-  {NULL, NULL}
-};
 
 static const struct luaL_Reg luacrc32c_funcs [] = {
   {"value", luacrc32c_value},
@@ -235,12 +174,9 @@ static const struct luaL_Reg luacrc32c_funcs [] = {
   {NULL, NULL}
 };
 
-LUALIB_API int luaopen_luacrc32c(lua_State *L){
+LUALIB_API int luaopen_luacrc32c(lua_State *L) {
   luaL_newlib(L, luacrc32c_funcs);
-  luaL_newlib(L, luacrc32c_metamethods);
-  lua_setmetatable(L, -2);
-  lua_pushliteral(L,LUACRC32C_VERSION);
-  lua_setfield(L,-2,"_VERSION");
+  lua_pushliteral(L, "luacrc32c " TOSTRING(LUACRC32C_VERSION));
+  lua_setfield(L, -2, "_VERSION");
   return 1;
 }
-

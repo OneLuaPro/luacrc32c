@@ -71,8 +71,9 @@ endif()
 find_package(crc32c REQUIRED HINTS ${LUA_HINTS})
 
 # ------------------------------------------------------------------------------
-# Project defintion
-project(luacrc32c LANGUAGES C)
+# Project definition. The version number also appears in luacrc32c._VERSION and
+# in luacrc32c.html.
+project(luacrc32c VERSION 1.1.0 LANGUAGES C)
 
 # ------------------------------------------------------------------------------
 # Other settings
@@ -116,6 +117,8 @@ message(STATUS "C compiler flags: ${CMAKE_C_FLAGS} ${CMAKE_C_FLAGS_${CMAKE_BUILD
 add_library(luacrc32c SHARED)
 # setup lua include directory
 target_include_directories(luacrc32c PRIVATE ${LIBLUA_INCLUDEDIR})
+target_compile_definitions(luacrc32c PRIVATE
+  LUACRC32C_VERSION=${PROJECT_VERSION})
 # setup platform-specific sources, compile and linker options
 if(WIN32 AND NOT MinGW)
   target_compile_definitions(luacrc32c PRIVATE
@@ -131,6 +134,25 @@ target_sources(luacrc32c PRIVATE src/luacrc32c.c)
 install(TARGETS luacrc32c RUNTIME DESTINATION ${INSTALL_TOP_CDIR})
 
 # ------------------------------------------------------------------------------
-# Install docs
-install(DIRECTORY doc/ DESTINATION ${INSTALL_DOCDIR})	# "/" omits leading dir
+# Create luacrc32c.html from README.md and install it
+find_program(PANDOC_EXECUTABLE pandoc DOC "Path to pandoc executable")
+if(NOT PANDOC_EXECUTABLE)
+  message(FATAL_ERROR "Pandoc not found, it is needed to create luacrc32c.html.")
+endif()
+set(LUACRC32C_HTML "${CMAKE_CURRENT_BINARY_DIR}/luacrc32c.html")
+add_custom_command(
+  OUTPUT "${LUACRC32C_HTML}"
+  COMMAND ${PANDOC_EXECUTABLE} README.md -f gfm -t html5 -s
+  --shift-heading-level-by=-1 --toc --toc-depth=2
+  --metadata lang=en "--metadata=date:Version ${PROJECT_VERSION}"
+  --embed-resources --css doc/luacrc32c.css -o "${LUACRC32C_HTML}"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/README.md"
+  "${CMAKE_CURRENT_SOURCE_DIR}/doc/luacrc32c.css"
+  "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+  COMMENT "Converting README.md to luacrc32c.html"
+  VERBATIM
+)
+add_custom_target(luacrc32c_doc ALL DEPENDS "${LUACRC32C_HTML}")
+install(FILES "${LUACRC32C_HTML}" DESTINATION ${INSTALL_DOCDIR})
 install(FILES test/luacrc32c_test.lua DESTINATION ${INSTALL_DOCDIR})
